@@ -7,7 +7,7 @@ set -euo pipefail
 export LC_ALL=C
 umask 077
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
 readonly PROG="${0##*/}"
 
 # Defaults, overridable by command line options.
@@ -17,6 +17,7 @@ RATE_LIMIT=50
 EXCLUDE_FILE=""
 OUTDIR=""
 PROBE=true
+ASSUME_YES=false
 DOMAIN=""
 WORKDIR=""
 
@@ -38,6 +39,7 @@ Options:
   -p PORTS  Ports to probe (default: $PORTS)
   -t SEC    Time limit per source, in seconds (default: $SOURCE_TIMEOUT)
   -r NUM    Maximum HTTP requests per second (default: $RATE_LIMIT)
+  -y        Install missing tools without asking
   -n        Enumerate only, do not send any request to the target
   -h        Show this help
   -V        Show version
@@ -49,7 +51,7 @@ USAGE
 
 parse_args() {
     local opt
-    while getopts ':o:x:p:t:r:nhV' opt; do
+    while getopts ':o:x:p:t:r:ynhV' opt; do
         case "$opt" in
             o) OUTDIR="$OPTARG" ;;
             x) EXCLUDE_FILE="$OPTARG" ;;
@@ -57,6 +59,7 @@ parse_args() {
             t) SOURCE_TIMEOUT="$OPTARG" ;;
             r) RATE_LIMIT="$OPTARG" ;;
             n) PROBE=false ;;
+            y) ASSUME_YES=true ;;
             h) usage; exit 0 ;;
             V) echo "$VERSION"; exit 0 ;;
             :) die "Option -$OPTARG needs a value" ;;
@@ -77,18 +80,82 @@ parse_args() {
     OUTDIR="${OUTDIR:-results/$DOMAIN}"
 }
 
+# --- Dependencies: check first, install what is missing ----------------------
+
+is_pd_httpx() {
+    local help
+    has httpx || return 1
+    help=$(httpx -h 2>&1 || true)
+    [[ "$help" == *-tech-detect* ]]
+}
+
+confirm() {
+    $ASSUME_YES && return 0
+    [[ -t 0 ]] || return 1
+    local answer
+    read -r -p "[?] $1 [y/N] " answer
+    [[ "$answer" == [yY] ]]
+}
+
+install_system() {
+    has apt-get || { warn "Automatic install needs apt-get: install $* manually"; return 1; }
+    local -a sudo_cmd=()
+    if (( EUID != 0 )); then sudo_cmd=(sudo); fi
+    "${sudo_cmd[@]}" apt-get update && "${sudo_cmd[@]}" apt-get install -y "$@"
+}
+
+install_go_tool() {
+    if ! has go; then
+        install_system golang-go ca-certificates || return 1
+    fi
+    log "Installing $1 (this can take a few minutes)"
+    # GOTOOLCHAIN=auto lets an older Go fetch the version a tool requires.
+    GOTOOLCHAIN=auto GOBIN="$HOME/go/bin" go install "$2@latest"
+}
+
 check_dependencies() {
+    # Tools installed with "go install" live here.
+    export PATH="$PATH:$HOME/go/bin"
+    if [[ -x "$HOME/go/bin/httpx" ]] && ! is_pd_httpx; then
+        export PATH="$HOME/go/bin:$PATH"
+    fi
+
     local tool
+    local -a system=() go_tools=()
+    for tool in curl jq timeout; do
+        has "$tool" && continue
+        if [[ "$tool" == timeout ]]; then system+=(coreutils); else system+=("$tool"); fi
+    done
+    has subfinder || go_tools+=(subfinder)
+    has assetfinder || go_tools+=(assetfinder)
+    if $PROBE && ! is_pd_httpx; then go_tools+=(httpx); fi
+
+    if (( ${#system[@]} + ${#go_tools[@]} > 0 )); then
+        warn "Missing tools: ${system[*]} ${go_tools[*]}"
+        if confirm "Install them now?"; then
+            if (( ${#system[@]} > 0 )); then
+                install_system "${system[@]}" || warn "System package install failed"
+            fi
+            for tool in "${go_tools[@]}"; do
+                case "$tool" in
+                    subfinder) install_go_tool "$tool" github.com/projectdiscovery/subfinder/v2/cmd/subfinder ;;
+                    assetfinder) install_go_tool "$tool" github.com/tomnomnom/assetfinder ;;
+                    httpx)
+                        install_go_tool "$tool" github.com/projectdiscovery/httpx/cmd/httpx
+                        export PATH="$HOME/go/bin:$PATH"
+                        ;;
+                esac || warn "Could not install $tool"
+            done
+            hash -r
+        fi
+    fi
+
+    # Required tools must exist now. Optional sources are skipped if missing.
     for tool in curl jq timeout; do
         has "$tool" || die "Required tool not found: $tool"
     done
-    if $PROBE; then
-        has httpx || die "httpx not found (install it or use -n)"
-        # A Python package also installs a command called "httpx".
-        local help
-        help=$(httpx -h 2>&1 || true)
-        [[ "$help" == *-tech-detect* ]] \
-            || die "The 'httpx' in PATH is not ProjectDiscovery httpx"
+    if $PROBE && ! is_pd_httpx; then
+        die "ProjectDiscovery httpx is required (rerun with -y to install, or use -n)"
     fi
 }
 
