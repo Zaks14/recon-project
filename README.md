@@ -20,8 +20,8 @@ Optional sources: [subfinder](https://github.com/projectdiscovery/subfinder), [a
 ## Usage
 
 ```bash
-git clone <your-repository-url>
-cd <repository-folder>
+git clone https://github.com/Zaks14/recon-project.git
+cd recon-project
 ./recon.sh example.com
 ./recon.sh -x out-of-scope.txt -r 20 example.com
 ./recon.sh -n example.com      # no requests to the target
