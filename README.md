@@ -62,3 +62,7 @@ shellcheck recon.sh tests/run.sh
 ## License
 
 MIT
+
+## Auto install
+
+Missing tools are detected before the scan starts. The script asks before installing them; use `-y` to skip the question. Automatic installation needs apt-get.
